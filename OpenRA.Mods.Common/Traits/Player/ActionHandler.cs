@@ -10,6 +10,7 @@
 #endregion
 
 using System;
+using System.Collections.Generic;
 using OpenRA.Traits;
 using RLProto = OpenRA.Mods.Common.RL;
 
@@ -27,6 +28,130 @@ namespace OpenRA.Mods.Common.Traits
 		{
 			this.world = world;
 			this.player = player;
+		}
+
+		/// <summary>
+		/// True when the actor exists and is controlled by this handler's player.
+		/// This is the engine-side ownership boundary for multi-agent matches.
+		/// </summary>
+		bool IsOwned(Actor actor)
+		{
+			return actor != null && !actor.IsDead && actor.IsInWorld && actor.Owner == player;
+		}
+
+		/// <summary>
+		/// True when the player is allowed to know about / target this actor.
+		/// Own and allied actors are always allowed; otherwise require shroud visibility.
+		/// Do not distinguish "dead" from "hidden" in RPC error messages.
+		/// </summary>
+		bool IsTargetable(Actor actor)
+		{
+			if (actor == null || actor.IsDead || !actor.IsInWorld)
+				return false;
+
+			if (actor.Owner == player || player.IsAlliedWith(actor.Owner))
+				return true;
+
+			// A visible disguise presents an apparent owner. A spy disguised as
+			// the viewer must not become targetable as an enemy; the generic
+			// rejection avoids disclosing its true identity.
+			var effective = actor.EffectiveOwner;
+			var apparentOwner = effective != null && effective.Disguised && effective.Owner != null
+				? effective.Owner
+				: actor.Owner;
+			if (apparentOwner == player || player.IsAlliedWith(apparentOwner))
+				return false;
+
+			return FairObservationRules.CanObserve(
+				player.Shroud.IsVisible(actor.CenterPosition),
+				actor.CanBeViewedByPlayer(player));
+		}
+
+		/// <summary>
+		/// Validate a batch without issuing anything. Returns one result per command.
+		/// A NO_OP is accepted; FAST_ADVANCE is never accepted in match mode.
+		/// </summary>
+		public List<RLProto.CommandResult> ValidateCommands(IEnumerable<RLProto.Command> commands)
+		{
+			var results = new List<RLProto.CommandResult>();
+			var index = 0;
+			foreach (var command in commands)
+			{
+				var result = new RLProto.CommandResult { Index = index++, Accepted = false, Reason = "rejected" };
+				try
+				{
+					if (command.Action == RLProto.ActionType.NoOp)
+					{
+						result.Accepted = true;
+						result.Reason = "no_op";
+					}
+					else if (command.Action == RLProto.ActionType.FastAdvance)
+					{
+						result.Reason = "fast_advance_not_allowed";
+					}
+					else if (ConvertCommand(command) != null)
+					{
+						result.Accepted = true;
+						result.Reason = "queued";
+					}
+				}
+				catch (Exception e)
+				{
+					Log.Write("rl-bridge", $"Command validation error: {e.Message}");
+					result.Reason = "invalid";
+				}
+
+				results.Add(result);
+			}
+
+			return results;
+		}
+
+		/// <summary>
+		/// Validate all commands, then issue the valid ones directly on the world.
+		/// Used by the real-time match clock under the match lock.
+		/// </summary>
+		public List<RLProto.CommandResult> IssueCommands(IEnumerable<RLProto.Command> commands, IReadOnlyList<int> originalIndexes = null)
+		{
+			var results = new List<RLProto.CommandResult>();
+			var index = 0;
+			foreach (var command in commands)
+			{
+				var resultIndex = originalIndexes != null && index < originalIndexes.Count ? originalIndexes[index] : index;
+				index++;
+				var result = new RLProto.CommandResult { Index = resultIndex, Accepted = false, Reason = "rejected" };
+				try
+				{
+					if (command.Action == RLProto.ActionType.NoOp)
+					{
+						result.Accepted = true;
+						result.Reason = "no_op";
+					}
+					else if (command.Action == RLProto.ActionType.FastAdvance)
+					{
+						result.Reason = "fast_advance_not_allowed";
+					}
+					else
+					{
+						var order = ConvertCommand(command);
+						if (order != null)
+						{
+							world.IssueOrder(order);
+							result.Accepted = true;
+							result.Reason = "queued";
+						}
+					}
+				}
+				catch (Exception e)
+				{
+					Log.Write("rl-bridge", $"Command issue error: {e.Message}");
+					result.Reason = "invalid";
+				}
+
+				results.Add(result);
+			}
+
+			return results;
 		}
 
 		public void ProcessAction(RLProto.AgentAction agentAction, IBot bot)
@@ -86,6 +211,9 @@ namespace OpenRA.Mods.Common.Traits
 				case RLProto.ActionType.Guard:
 					return CreateGuardOrder(cmd);
 
+				case RLProto.ActionType.Disguise:
+					return CreateDisguiseOrder(cmd);
+
 				case RLProto.ActionType.SetStance:
 					return CreateSetStanceOrder(cmd);
 
@@ -117,37 +245,41 @@ namespace OpenRA.Mods.Common.Traits
 		Order CreateMoveOrder(RLProto.Command cmd)
 		{
 			var subject = world.GetActorById(cmd.ActorId);
-			if (subject == null || subject.IsDead || !subject.IsInWorld)
+			if (!IsOwned(subject))
 				return null;
 
 			var cell = new CPos(cmd.TargetX, cmd.TargetY);
-			var target = Target.FromCell(world, cell);
+			if (!world.Map.Contains(cell))
+				return null;
 
+			var target = Target.FromCell(world, cell);
 			return new Order("Move", subject, target, cmd.Queued);
 		}
 
 		Order CreateAttackMoveOrder(RLProto.Command cmd)
 		{
 			var subject = world.GetActorById(cmd.ActorId);
-			if (subject == null || subject.IsDead || !subject.IsInWorld)
+			if (!IsOwned(subject))
 				return null;
 
 			var cell = new CPos(cmd.TargetX, cmd.TargetY);
-			var target = Target.FromCell(world, cell);
+			if (!world.Map.Contains(cell))
+				return null;
 
+			var target = Target.FromCell(world, cell);
 			return new Order("AttackMove", subject, target, cmd.Queued);
 		}
 
 		Order CreateAttackOrder(RLProto.Command cmd)
 		{
 			var subject = world.GetActorById(cmd.ActorId);
-			if (subject == null || subject.IsDead || !subject.IsInWorld)
+			if (!IsOwned(subject))
 				return null;
 
 			if (cmd.TargetActorId != 0)
 			{
 				var targetActor = world.GetActorById(cmd.TargetActorId);
-				if (targetActor == null || targetActor.IsDead || !targetActor.IsInWorld)
+				if (!IsTargetable(targetActor))
 					return null;
 
 				return new Order("Attack", subject, Target.FromActor(targetActor), cmd.Queued);
@@ -155,13 +287,16 @@ namespace OpenRA.Mods.Common.Traits
 
 			// Attack-ground at position
 			var cell = new CPos(cmd.TargetX, cmd.TargetY);
+			if (!world.Map.Contains(cell))
+				return null;
+
 			return new Order("ForceAttack", subject, Target.FromCell(world, cell), cmd.Queued);
 		}
 
 		Order CreateStopOrder(RLProto.Command cmd)
 		{
 			var subject = world.GetActorById(cmd.ActorId);
-			if (subject == null || subject.IsDead || !subject.IsInWorld)
+			if (!IsOwned(subject))
 				return null;
 
 			return new Order("Stop", subject, false);
@@ -170,7 +305,7 @@ namespace OpenRA.Mods.Common.Traits
 		Order CreateHarvestOrder(RLProto.Command cmd)
 		{
 			var subject = world.GetActorById(cmd.ActorId);
-			if (subject == null || subject.IsDead || !subject.IsInWorld)
+			if (!IsOwned(subject))
 				return null;
 
 			if (cmd.TargetX != 0 || cmd.TargetY != 0)
@@ -213,7 +348,7 @@ namespace OpenRA.Mods.Common.Traits
 		Order CreateDeployOrder(RLProto.Command cmd)
 		{
 			var subject = world.GetActorById(cmd.ActorId);
-			if (subject == null || subject.IsDead || !subject.IsInWorld)
+			if (!IsOwned(subject))
 				return null;
 
 			return new Order("DeployTransform", subject, false);
@@ -222,7 +357,7 @@ namespace OpenRA.Mods.Common.Traits
 		Order CreateSellOrder(RLProto.Command cmd)
 		{
 			var subject = world.GetActorById(cmd.ActorId);
-			if (subject == null || subject.IsDead || !subject.IsInWorld)
+			if (!IsOwned(subject))
 				return null;
 
 			return new Order("Sell", subject, false) { IsImmediate = true };
@@ -231,7 +366,7 @@ namespace OpenRA.Mods.Common.Traits
 		Order CreateRepairOrder(RLProto.Command cmd)
 		{
 			var subject = world.GetActorById(cmd.ActorId);
-			if (subject == null || subject.IsDead || !subject.IsInWorld)
+			if (!IsOwned(subject))
 				return null;
 
 			return new Order("RepairBuilding", subject, false) { IsImmediate = true };
@@ -276,8 +411,18 @@ namespace OpenRA.Mods.Common.Traits
 			}
 
 			// Resolve building info for placement validation
-			var actorInfo = world.Map.Rules.Actors[cmd.ItemType.ToLowerInvariant()];
+			if (!world.Map.Rules.Actors.TryGetValue(cmd.ItemType.ToLowerInvariant(), out var actorInfo))
+			{
+				Log.Write("rl-bridge", $"Cannot place '{cmd.ItemType}': unknown actor type");
+				return null;
+			}
+
 			var bi = actorInfo.TraitInfoOrDefault<BuildingInfo>();
+			if (bi == null)
+			{
+				Log.Write("rl-bridge", $"Cannot place '{cmd.ItemType}': not a building");
+				return null;
+			}
 
 			// Try agent's requested position first
 			var requestedCell = new CPos(cmd.TargetX, cmd.TargetY);
@@ -381,21 +526,34 @@ namespace OpenRA.Mods.Common.Traits
 		Order CreateSetRallyPointOrder(RLProto.Command cmd)
 		{
 			var subject = world.GetActorById(cmd.ActorId);
-			if (subject == null || subject.IsDead || !subject.IsInWorld)
+			if (!IsOwned(subject))
 				return null;
 
 			var cell = new CPos(cmd.TargetX, cmd.TargetY);
 			return new Order("SetRallyPoint", subject, Target.FromCell(world, cell), false);
 		}
 
-		Order CreateGuardOrder(RLProto.Command cmd)
+		Order CreateDisguiseOrder(RLProto.Command cmd)
 		{
 			var subject = world.GetActorById(cmd.ActorId);
-			if (subject == null || subject.IsDead || !subject.IsInWorld)
+			if (!IsOwned(subject))
 				return null;
 
 			var target = world.GetActorById(cmd.TargetActorId);
-			if (target == null || target.IsDead || !target.IsInWorld)
+			if (!IsTargetable(target))
+				return null;
+
+			return new Order("Disguise", subject, Target.FromActor(target), cmd.Queued);
+		}
+
+		Order CreateGuardOrder(RLProto.Command cmd)
+		{
+			var subject = world.GetActorById(cmd.ActorId);
+			if (!IsOwned(subject))
+				return null;
+
+			var target = world.GetActorById(cmd.TargetActorId);
+			if (!IsTargetable(target))
 				return null;
 
 			return new Order("Guard", subject, Target.FromActor(target), cmd.Queued);
@@ -404,7 +562,7 @@ namespace OpenRA.Mods.Common.Traits
 		Order CreateSetStanceOrder(RLProto.Command cmd)
 		{
 			var subject = world.GetActorById(cmd.ActorId);
-			if (subject == null || subject.IsDead || !subject.IsInWorld)
+			if (!IsOwned(subject))
 				return null;
 
 			// Stance encoded in target_x: 0=HoldFire, 1=ReturnFire, 2=Defend, 3=AttackAnything
@@ -417,11 +575,11 @@ namespace OpenRA.Mods.Common.Traits
 		Order CreateEnterTransportOrder(RLProto.Command cmd)
 		{
 			var subject = world.GetActorById(cmd.ActorId);
-			if (subject == null || subject.IsDead || !subject.IsInWorld)
+			if (!IsOwned(subject))
 				return null;
 
 			var target = world.GetActorById(cmd.TargetActorId);
-			if (target == null || target.IsDead || !target.IsInWorld)
+			if (!IsTargetable(target))
 				return null;
 
 			return new Order("EnterTransport", subject, Target.FromActor(target), cmd.Queued);
@@ -430,7 +588,7 @@ namespace OpenRA.Mods.Common.Traits
 		Order CreateUnloadOrder(RLProto.Command cmd)
 		{
 			var subject = world.GetActorById(cmd.ActorId);
-			if (subject == null || subject.IsDead || !subject.IsInWorld)
+			if (!IsOwned(subject))
 				return null;
 
 			return new Order("Unload", subject, false);
@@ -439,7 +597,7 @@ namespace OpenRA.Mods.Common.Traits
 		Order CreatePowerDownOrder(RLProto.Command cmd)
 		{
 			var subject = world.GetActorById(cmd.ActorId);
-			if (subject == null || subject.IsDead || !subject.IsInWorld)
+			if (!IsOwned(subject))
 				return null;
 
 			return new Order("PowerDown", subject, false);
@@ -448,7 +606,7 @@ namespace OpenRA.Mods.Common.Traits
 		Order CreateSetPrimaryOrder(RLProto.Command cmd)
 		{
 			var subject = world.GetActorById(cmd.ActorId);
-			if (subject == null || subject.IsDead || !subject.IsInWorld)
+			if (!IsOwned(subject))
 				return null;
 
 			return new Order("PrimaryProducer", subject, false);

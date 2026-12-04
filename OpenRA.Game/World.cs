@@ -411,6 +411,13 @@ namespace OpenRA
 		public event Action<Actor> ActorAdded = _ => { };
 		public event Action<Actor> ActorRemoved = _ => { };
 
+		/// <summary>
+		/// Raised on the owning simulation thread after a completed game tick.
+		/// Used by deterministic replay checkpoint recording; observers must
+		/// not mutate the World.
+		/// </summary>
+		public event Action<World> PostTick = _ => { };
+
 		public bool Paused { get; internal set; }
 		public bool PredictedPaused { get; internal set; }
 
@@ -438,6 +445,7 @@ namespace OpenRA
 
 		public void Tick()
 		{
+			var ticked = false;
 			if (wasLoadingGameSave && !IsLoadingGameSave)
 			{
 				foreach (var kv in gameSaveTraitData)
@@ -466,6 +474,7 @@ namespace OpenRA
 			if (!Paused && (Type != WorldType.Shellmap || !gameSettings.PauseShellmap || WorldTick == 0))
 			{
 				WorldTick++;
+				ticked = true;
 
 				using (new PerfSample("tick_actors"))
 					foreach (var a in actors.Values)
@@ -478,6 +487,9 @@ namespace OpenRA
 
 			while (frameEndActions.Count != 0)
 				frameEndActions.Dequeue()(this);
+
+			if (ticked)
+				PostTick(this);
 		}
 
 		// For things that want to update their render state once per tick, ignoring pause state

@@ -204,6 +204,12 @@ namespace OpenRA.Traits
 	{
 		bool Disguised { get; }
 		Player Owner { get; }
+
+		/// <summary>
+		/// Actor type a viewer perceives. Disguise overrides this; transient
+		/// effective-owner traits may leave it null and retain their real info.
+		/// </summary>
+		ActorInfo ApparentActorInfo => null;
 	}
 
 	public interface ITooltip

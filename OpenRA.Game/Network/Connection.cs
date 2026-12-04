@@ -45,24 +45,43 @@ namespace OpenRA.Network
 		readonly Queue<(int Frame, int SyncHash, ulong DefeatState)> sync = [];
 		readonly Queue<(int Frame, OrderPacket Orders)> orders = [];
 		readonly Queue<OrderPacket> immediateOrders = [];
+		ReplayRecorder recorder;
 		bool disposed;
+
+		public ReplayRecorder Recorder => recorder;
+
+		public void StartRecording(ReplayRecorder replayRecorder)
+		{
+			recorder?.Dispose();
+			recorder = replayRecorder;
+		}
 
 		int IConnection.LocalClientId => LocalClientId;
 
 		void IConnection.StartGame()
 		{
-			// Inject an empty frame to fill the gap we are making by projecting forward orders
-			orders.Enqueue((0, new OrderPacket([])));
+			// Inject an empty frame to fill the gap we are making by projecting forward orders.
+			// Its effective receive frame is 1; record it so replay pacing matches live play.
+			var packet = new OrderPacket([]);
+			orders.Enqueue((0, packet));
+			recorder?.Receive(LocalClientId, packet.Serialize(1));
 		}
 
 		void IConnection.Send(int frame, IEnumerable<Order> o)
 		{
-			orders.Enqueue((frame, new OrderPacket(o)));
+			var packet = new OrderPacket(o);
+			orders.Enqueue((frame, packet));
+
+			// Receive projects local orders forward by one frame. Record the
+			// effective frame so a replay reproduces the same order timeline.
+			recorder?.Receive(LocalClientId, packet.Serialize(frame + 1));
 		}
 
 		void IConnection.SendImmediate(IEnumerable<Order> o)
 		{
-			immediateOrders.Enqueue(new OrderPacket(o));
+			var packet = new OrderPacket(o);
+			immediateOrders.Enqueue(packet);
+			recorder?.Receive(LocalClientId, packet.Serialize(0));
 		}
 
 		void IConnection.SendSync(int frame, int syncHash, ulong defeatState)
@@ -93,6 +112,8 @@ namespace OpenRA.Network
 		void IDisposable.Dispose()
 		{
 			disposed = true;
+			recorder?.Dispose();
+			recorder = null;
 		}
 	}
 

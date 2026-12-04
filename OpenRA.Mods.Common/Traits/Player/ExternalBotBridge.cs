@@ -82,6 +82,14 @@ namespace OpenRA.Mods.Common.Traits
 
 		public volatile bool IsEnabled;
 
+		/// <summary>True when this bridge belongs to a real-time match clock.
+		/// In that mode the match coordinator owns unpause, ticking, action
+		/// application, observation publication and terminal state.</summary>
+		internal volatile bool ManagedByMatch;
+
+		/// <summary>Player internal name used as the match routing key.</summary>
+		internal string MatchPlayerId { get; set; }
+
 		readonly ExternalBotBridgeInfo info;
 		readonly World world;
 		readonly Queue<Order> orders = new();
@@ -177,6 +185,39 @@ namespace OpenRA.Mods.Common.Traits
 		/// <summary>Session/episode ID used as the routing key for gRPC calls.</summary>
 		public string SessionId => episodeId;
 
+		internal Player Player => player;
+		internal ActionHandler CommandHandler => actionHandler;
+		internal ObservationSerializer Serializer => observationSerializer;
+
+		/// <summary>
+		/// Build one observation snapshot for this bridge's player. The match
+		/// coordinator calls this once per published window and distributes the
+		/// result; do not call it from multiple threads for the same tick.
+		/// </summary>
+		float[] resourceMemory;
+
+		internal RLProto.GameObservation BuildObservation(bool fairObservation)
+		{
+			var cells = world.Map.MapSize.Width * world.Map.MapSize.Height;
+			if (fairObservation && (resourceMemory == null || resourceMemory.Length != cells))
+			{
+				resourceMemory = new float[cells];
+				Array.Fill(resourceMemory, float.NaN);
+			}
+
+			var obs = observationSerializer.Serialize(world.WorldTick, fairObservation, resourceMemory);
+
+			var shroud = player?.Shroud;
+			if (shroud != null)
+			{
+				var totalCells = world.Map.AllCells.Count();
+				var exploredCells = world.Map.AllCells.Count(c => shroud.IsExplored(c));
+				obs.ExploredPercent = totalCells > 0 ? (float)exploredCells / totalCells * 100f : 0f;
+			}
+
+			return obs;
+		}
+
 		public ExternalBotBridge(ExternalBotBridgeInfo info, ActorInitializer init)
 		{
 			this.info = info;
@@ -253,8 +294,10 @@ namespace OpenRA.Mods.Common.Traits
 			observationSerializer = new ObservationSerializer(world, player, episodeId);
 			actionHandler = new ActionHandler(world, player);
 
-			// Register in the session registry
-			Sessions[episodeId] = this;
+			// Register in the session registry. In a match two bridges share the
+			// same episode id; TryAdd keeps the first as the legacy primary so
+			// neither overwrites the other.
+			Sessions.TryAdd(episodeId, this);
 
 			// Pause game until RL agent connects (gives LLM time to plan)
 			if (MultiSessionMode)
@@ -297,6 +340,24 @@ namespace OpenRA.Mods.Common.Traits
 		/// </summary>
 		internal void Deactivate()
 		{
+			// Match lifecycle is owned by RLMatchCoordinator. Do not let one
+			// player's disconnect tear down the shared World.
+			if (ManagedByMatch)
+			{
+				Log.Write("rl-bridge", $"Match player {player?.InternalName} disconnected; match coordinator owns teardown");
+				return;
+			}
+
+			DeactivateCore();
+		}
+
+		internal void DeactivateForMatch()
+		{
+			DeactivateCore();
+		}
+
+		void DeactivateCore()
+		{
 			Sessions.TryRemove(episodeId, out _);
 			SessionDone.Set();
 			TickRequested.Set(); // Wake tick loop so it can exit
@@ -319,11 +380,20 @@ namespace OpenRA.Mods.Common.Traits
 			if (!IsEnabled || self.World.IsLoadingGameSave)
 				return;
 
-			// Detect game over in Tick (IGameOver.GameOver doesn't fire on Player traits)
-			if (!gameOverHandled && world.IsGameOver)
+			// In a real-time match, RLMatchCoordinator drains actions and
+			// publishes observations under the match lock. The player trait
+			// must not complete per-bridge FastAdvance or deactivate the World.
+			if (ManagedByMatch)
+				return;
+
+			// Detect game over in Tick (IGameOver.GameOver doesn't fire on Player traits).
+			// Also end the episode when the controlled player wins/loses but the
+			// world keeps running for the remaining AI players.
+			var playerFinished = player.WinState != WinState.Undefined;
+			if (!gameOverHandled && (world.IsGameOver || playerFinished))
 			{
 				gameOverHandled = true;
-				Log.Write("rl-bridge", $"Game over detected at tick {world.WorldTick}, session {episodeId}");
+				Log.Write("rl-bridge", $"Episode finished at tick {world.WorldTick}, session {episodeId}, playerWinState={player.WinState}");
 
 				// Complete any pending FastAdvance so the gRPC call returns immediately
 				// instead of hanging until the 300s deadline.
@@ -334,7 +404,9 @@ namespace OpenRA.Mods.Common.Traits
 					{
 						var obs = observationSerializer.Serialize(world.WorldTick);
 						obs.Done = true;
-						obs.Result = player.WinState == WinState.Won ? "win" : "lose";
+						obs.Result = player.WinState == WinState.Won ? "win"
+							: player.WinState == WinState.Lost ? "lose"
+							: "draw";
 						gameOverTcs.TrySetResult(obs);
 					}
 					catch (Exception e)
@@ -347,24 +419,30 @@ namespace OpenRA.Mods.Common.Traits
 					world.SetTickScale(1.0f);
 				}
 
-				if (MultiSessionMode)
+				// Only shut down the session when the whole world is over.
+				// If just this player finished, leave the bridge alive so the
+				// client can fetch the final observation and destroy the session.
+				if (world.IsGameOver)
 				{
-					// In multi-session mode, just deactivate — don't exit the process
-					Deactivate();
-				}
-				else
-				{
-					// Legacy single-session mode: exit the whole process
-					new Thread(() =>
+					if (MultiSessionMode)
 					{
-						Thread.Sleep(3000);
-						Log.Write("rl-bridge", "Exiting game process to finalize replay");
-						Game.Exit();
-					})
+						// In multi-session mode, just deactivate — don't exit the process
+						Deactivate();
+					}
+					else
 					{
-						IsBackground = true,
-						Name = "RL-Bridge-GameOver"
-					}.Start();
+						// Legacy single-session mode: exit the whole process
+						new Thread(() =>
+						{
+							Thread.Sleep(3000);
+							Log.Write("rl-bridge", "Exiting game process to finalize replay");
+							Game.Exit();
+						})
+						{
+							IsBackground = true,
+							Name = "RL-Bridge-GameOver"
+						}.Start();
+					}
 				}
 			}
 
@@ -538,6 +616,13 @@ namespace OpenRA.Mods.Common.Traits
 		{
 			agentConnected = true;
 
+			// The match clock unpauses only when every player is ready.
+			if (ManagedByMatch)
+			{
+				Log.Write("rl-bridge", $"Match agent connected for {player?.InternalName}");
+				return;
+			}
+
 			// Use SetLocalPauseState for immediate effect — SetPauseState issues an Order
 			// which requires the game loop to process it, but Tick() doesn't run while
 			// Paused is true, creating a deadlock for custom maps where loading is slow.
@@ -552,6 +637,12 @@ namespace OpenRA.Mods.Common.Traits
 		internal void OnAgentDisconnected()
 		{
 			agentConnected = false;
+
+			if (ManagedByMatch)
+			{
+				Log.Write("rl-bridge", $"Match agent disconnected for {player?.InternalName}; session remains alive");
+				return;
+			}
 
 			if (MultiSessionMode)
 			{
@@ -842,6 +933,10 @@ namespace OpenRA.Mods.Common.Traits
 			int ticks, IEnumerable<RLProto.Command> commands, CancellationToken ct,
 			int checkEventsEvery = 0, IEnumerable<string> enabledInterruptNames = null)
 		{
+			if (ManagedByMatch)
+				throw new RpcException(new Status(StatusCode.FailedPrecondition,
+					$"Session {episodeId} is a real-time match; use SubmitMatchActions/GetMatchObservation"));
+
 			// Fail fast if session is already dead
 			if (SessionDone.IsSet)
 				throw new RpcException(new Status(StatusCode.Aborted,

@@ -10,7 +10,9 @@
 #endregion
 
 using System;
+using System.Collections.Generic;
 using System.IO;
+using System.Text.Json;
 using System.Threading;
 using OpenRA.FileFormats;
 using OpenRA.FileSystem;
@@ -30,6 +32,99 @@ namespace OpenRA.Mods.Common.LoadScreens
 		public virtual void Init(Manifest manifest, IReadOnlyFileSystem fileSystem)
 		{
 			this.fileSystem = fileSystem;
+		}
+
+		static void StartReplayExitWatcher(bool fastForward, string checkpointInput, string checkpointOutput)
+		{
+			var expected = new Dictionary<int, string>();
+			if (!string.IsNullOrEmpty(checkpointInput) && File.Exists(checkpointInput))
+			{
+				foreach (var line in File.ReadLines(checkpointInput))
+				{
+					if (string.IsNullOrWhiteSpace(line))
+						continue;
+					try
+					{
+						using var doc = JsonDocument.Parse(line);
+						var root = doc.RootElement;
+						if (root.TryGetProperty("tick", out var tick) &&
+							root.TryGetProperty("sha256", out var sha))
+							expected[tick.GetInt32()] = sha.GetString() ?? "";
+					}
+					catch (Exception e)
+					{
+						Log.Write("rl-bridge", $"Ignoring malformed checkpoint line: {e.Message}");
+					}
+				}
+			}
+
+			if (!string.IsNullOrEmpty(checkpointOutput))
+			{
+				var dir = Path.GetDirectoryName(checkpointOutput);
+				if (!string.IsNullOrEmpty(dir))
+					Directory.CreateDirectory(dir);
+				File.WriteAllText(checkpointOutput, "");
+			}
+
+			new Thread(() =>
+			{
+				var deadline = DateTime.UtcNow.AddMinutes(5);
+				var fastForwardApplied = false;
+				World checkpointWorld = null;
+				var written = new HashSet<int>();
+				void OnPostTick(World world)
+				{
+					if (expected.Count == 0 || string.IsNullOrEmpty(checkpointOutput) ||
+						!expected.TryGetValue(world.WorldTick, out var expectedHash) ||
+						!written.Add(world.WorldTick))
+						return;
+
+					var hash = RLStateCheckpoint.ComputeSha256(world, out var error);
+					var line = "{\"tick\":" + world.WorldTick +
+						",\"sha256\":\"" + hash +
+						"\",\"expected_sha256\":\"" + expectedHash +
+						"\",\"match\":" + (hash == expectedHash ? "true" : "false") +
+						",\"canonical_version\":\"" + RLStateCheckpoint.CanonicalVersion +
+						"\",\"error\":\"" + (error ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"}\n";
+					File.AppendAllText(checkpointOutput, line);
+				}
+
+				while (DateTime.UtcNow < deadline)
+				{
+					var connection = Game.OrderManager?.Connection as OpenRA.Network.ReplayConnection;
+					var world = Game.OrderManager?.World;
+					if (world != null && !ReferenceEquals(world, checkpointWorld))
+					{
+						if (checkpointWorld != null)
+							checkpointWorld.PostTick -= OnPostTick;
+						checkpointWorld = world;
+						world.PostTick += OnPostTick;
+					}
+					if (fastForward && !fastForwardApplied && world != null)
+					{
+						world.ReplayTimestep = 1;
+						fastForwardApplied = true;
+					}
+					if (connection != null && world != null && connection.FinalGameTick > 0 &&
+						world.WorldTick >= connection.FinalGameTick)
+					{
+						Log.Write("rl-bridge", $"Replay reached final tick {connection.FinalGameTick}; exiting");
+						Console.WriteLine($"REPLAY_REACHED_FINAL_TICK={connection.FinalGameTick}");
+						Thread.Sleep(250);
+						Game.Exit();
+						return;
+					}
+
+					Thread.Sleep(50);
+				}
+
+				Log.Write("rl-bridge", "Replay auto-exit watcher timed out");
+				Game.Exit();
+			})
+			{
+				IsBackground = true,
+				Name = "ReplayAutoExit"
+			}.Start();
 		}
 
 		public virtual void Display()
@@ -130,6 +225,12 @@ namespace OpenRA.Mods.Common.LoadScreens
 					if (modID != null && modID != Game.ModData.Manifest.Id && Game.Mods.TryGetValue(modID, out var mod))
 						Game.InitializeMod(mod, args);
 				}
+
+				if (Launch.ReplayAutoExit)
+					StartReplayExitWatcher(
+						Launch.ReplayFastForward,
+						Launch.ReplayCheckpoints,
+						Launch.ReplayCheckpointOutput);
 
 				return;
 			}

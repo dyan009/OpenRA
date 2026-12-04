@@ -18,6 +18,28 @@ using RLProto = OpenRA.Mods.Common.RL;
 namespace OpenRA.Mods.Common.Traits
 {
 	/// <summary>
+	/// Pure fairness rules shared by observation serialization and tests.
+	/// </summary>
+	public static class FairObservationRules
+	{
+		public static bool CanObserve(bool shroudVisible, bool actorVisible)
+		{
+			return shroudVisible && actorVisible;
+		}
+
+		public static float ResourceDensity(bool visible, bool explored, float liveDensity, float rememberedDensity)
+		{
+			if (visible)
+				return liveDensity;
+
+			if (explored && !float.IsNaN(rememberedDensity))
+				return rememberedDensity;
+
+			return 0f;
+		}
+	}
+
+	/// <summary>
 	/// Serializes the current game state visible to a player into a protobuf GameObservation.
 	/// </summary>
 	public sealed class ObservationSerializer
@@ -54,8 +76,14 @@ namespace OpenRA.Mods.Common.Traits
 			locomotor = world.WorldActor.TraitsImplementing<Locomotor>().FirstOrDefault();
 		}
 
-		public RLProto.GameObservation Serialize(int tick)
+		public RLProto.GameObservation Serialize(int tick, bool fairObservation = false, float[] resourceMemory = null)
 		{
+			// A player can be defeated while the world continues (the AI opponent
+			// remains alive). The RL episode must end as soon as the controlled
+			// player has won or lost, not only when the whole world ends.
+			var playerFinished = player.WinState != WinState.Undefined;
+			var done = world.IsGameOver || playerFinished;
+
 			var obs = new RLProto.GameObservation
 			{
 				Tick = tick,
@@ -63,10 +91,10 @@ namespace OpenRA.Mods.Common.Traits
 				Economy = SerializeEconomy(),
 				Military = SerializeMilitary(),
 				MapInfo = SerializeMapInfo(),
-				Done = world.IsGameOver,
+				Done = done,
 			};
 
-			if (world.IsGameOver)
+			if (done)
 			{
 				obs.Result = player.WinState == WinState.Won ? "win"
 					: player.WinState == WinState.Lost ? "lose"
@@ -74,9 +102,9 @@ namespace OpenRA.Mods.Common.Traits
 			}
 
 			SerializeOwnedActors(obs);
-			SerializeVisibleEnemies(obs);
+			SerializeVisibleEnemies(obs, fairObservation);
 			SerializeProduction(obs);
-			SerializeSpatialMap(obs);
+			SerializeSpatialMap(obs, fairObservation, resourceMemory);
 
 			return obs;
 		}
@@ -177,21 +205,33 @@ namespace OpenRA.Mods.Common.Traits
 
 				if (actor.Info.HasTraitInfo<BuildingInfo>())
 				{
-					var bldg = SerializeBuilding(actor, hpPercent, player.InternalName);
+					var bldg = SerializeBuilding(actor, hpPercent, player.InternalName, false);
 					obs.Buildings.Add(bldg);
 				}
 				else
 				{
-					var unit = SerializeUnit(actor, hpPercent, player.InternalName);
+					var unit = SerializeUnit(actor, hpPercent, player.InternalName, false);
 					obs.Units.Add(unit);
 				}
 			}
 		}
 
-		void SerializeVisibleEnemies(RLProto.GameObservation obs)
+		static Player ApparentOwner(Actor actor)
+		{
+			var effective = actor.EffectiveOwner;
+			if (effective != null && effective.Disguised && effective.Owner != null)
+				return effective.Owner;
+			return actor.Owner;
+		}
+
+		static ActorInfo ApparentInfo(Actor actor)
+		{
+			return actor.EffectiveOwner?.ApparentActorInfo ?? actor.Info;
+		}
+
+		void SerializeVisibleEnemies(RLProto.GameObservation obs, bool fairObservation)
 		{
 			var enemyCount = 0;
-			var visibleCount = 0;
 			var buildingCount = 0;
 			foreach (var actor in world.Actors)
 			{
@@ -202,25 +242,36 @@ namespace OpenRA.Mods.Common.Traits
 				if (actor == world.WorldActor)
 					continue;
 
+				var apparentOwner = ApparentOwner(actor);
+				if (apparentOwner == player || player.IsAlliedWith(apparentOwner))
+					continue;
+
+				var apparentInfo = ApparentInfo(actor);
 				enemyCount++;
 				try
 				{
-					var isBuilding = actor.Info.HasTraitInfo<BuildingInfo>();
+					var isBuilding = apparentInfo.HasTraitInfo<BuildingInfo>();
 					if (isBuilding) buildingCount++;
-					// Check if visible through shroud/fog
-					if (player.Shroud.IsVisible(actor.CenterPosition))
+					// Check shroud/fog and native actor visibility modifiers
+					// (cloak, disguise). A visible cell alone is not enough.
+					if (FairObservationRules.CanObserve(
+						player.Shroud.IsVisible(actor.CenterPosition),
+						actor.CanBeViewedByPlayer(player)))
 					{
 						var health = actor.TraitOrDefault<Health>();
 						var hpPercent = health != null ? (float)health.HP / health.MaxHP : 1f;
-
-						if (actor.Info.HasTraitInfo<BuildingInfo>())
+						if (isBuilding)
 						{
-							var bldg = SerializeBuilding(actor, hpPercent, actor.Owner.InternalName);
+							var bldg = SerializeBuilding(
+								actor, hpPercent, apparentOwner.InternalName,
+								fairObservation, apparentInfo);
 							obs.VisibleEnemyBuildings.Add(bldg);
 						}
 						else
 						{
-							var unit = SerializeUnit(actor, hpPercent, actor.Owner.InternalName);
+							var unit = SerializeUnit(
+								actor, hpPercent, apparentOwner.InternalName,
+								fairObservation, apparentInfo);
 							obs.VisibleEnemies.Add(unit);
 						}
 					}
@@ -234,12 +285,14 @@ namespace OpenRA.Mods.Common.Traits
 				Log.Write("rl-bridge", $"Tick {obs.Tick}: {enemyCount} enemy actors, {buildingCount} buildings, {obs.VisibleEnemyBuildings.Count} visible bldgs");
 		}
 
-		RLProto.RlBuildingInfo SerializeBuilding(Actor actor, float hpPercent, string owner)
+		RLProto.RlBuildingInfo SerializeBuilding(
+			Actor actor, float hpPercent, string owner, bool fairObservation,
+			ActorInfo apparentInfo = null)
 		{
 			var bldg = new RLProto.RlBuildingInfo
 			{
 				ActorId = actor.ActorID,
-				Type = actor.Info.Name,
+				Type = (apparentInfo ?? actor.Info).Name,
 				PosX = actor.CenterPosition.X,
 				PosY = actor.CenterPosition.Y,
 				HpPercent = hpPercent,
@@ -250,6 +303,22 @@ namespace OpenRA.Mods.Common.Traits
 			var bldgCell = world.Map.CellContaining(actor.CenterPosition);
 			bldg.CellX = bldgCell.X;
 			bldg.CellY = bldgCell.Y;
+
+			// Fair-play profile: do not expose enemy production, power,
+			// repair, rally or sell state that a human player cannot see.
+			if (fairObservation)
+			{
+				bldg.IsProducing = false;
+				bldg.ProductionProgress = 0f;
+				bldg.ProducingItem = "";
+				bldg.IsPowered = false;
+				bldg.IsRepairing = false;
+				bldg.SellValue = 0;
+				bldg.RallyX = -1;
+				bldg.RallyY = -1;
+				bldg.PowerAmount = 0;
+				return bldg;
+			}
 
 			// Power
 			var powerTrait = actor.TraitOrDefault<Power>();
@@ -301,12 +370,15 @@ namespace OpenRA.Mods.Common.Traits
 			return bldg;
 		}
 
-		RLProto.RlUnitInfo SerializeUnit(Actor actor, float hpPercent, string owner)
+		RLProto.RlUnitInfo SerializeUnit(
+			Actor actor, float hpPercent, string owner, bool fairObservation,
+			ActorInfo apparentInfo = null)
 		{
+			apparentInfo ??= actor.Info;
 			var unit = new RLProto.RlUnitInfo
 			{
 				ActorId = actor.ActorID,
-				Type = actor.Info.Name,
+				Type = apparentInfo.Name,
 				PosX = actor.CenterPosition.X,
 				PosY = actor.CenterPosition.Y,
 				HpPercent = hpPercent,
@@ -320,6 +392,27 @@ namespace OpenRA.Mods.Common.Traits
 			var cell = world.Map.CellContaining(actor.CenterPosition);
 			unit.CellX = cell.X;
 			unit.CellY = cell.Y;
+
+			// Fair-play profile: keep only information a human player can
+			// observe (type, position, health, facing, base combat stats).
+			if (fairObservation)
+			{
+				unit.CanAttack = apparentInfo.HasTraitInfo<AttackBaseInfo>();
+				var fairAttack = unit.CanAttack ? actor.TraitOrDefault<AttackBase>() : null;
+				if (fairAttack != null)
+					unit.AttackRange = fairAttack.GetMaximumRange().Length;
+
+				var fairFacing = actor.TraitOrDefault<IFacing>();
+				if (fairFacing != null)
+					unit.Facing = fairFacing.Facing.Angle;
+
+				var fairMobile = apparentInfo.TraitInfoOrDefault<MobileInfo>();
+				if (fairMobile != null)
+					unit.Speed = fairMobile.Speed;
+
+				unit.IsBuilding = apparentInfo.HasTraitInfo<BuildingInfo>();
+				return unit;
+			}
 
 			// Current activity
 			var activity = actor.CurrentActivity;
@@ -410,7 +503,7 @@ namespace OpenRA.Mods.Common.Traits
 			};
 		}
 
-		void SerializeSpatialMap(RLProto.GameObservation obs)
+		void SerializeSpatialMap(RLProto.GameObservation obs, bool fairObservation, float[] resourceMemory)
 		{
 			EnsureTraitsCached();
 
@@ -458,12 +551,21 @@ namespace OpenRA.Mods.Common.Traits
 					else if (actor != player.PlayerActor)
 						ownUnitDensity[idx]++;
 				}
-				else if (shroud.IsVisible(actor.CenterPosition))
+				else
 				{
-					if (actor.Info.HasTraitInfo<BuildingInfo>())
-						enemyBuildingCells[idx] = true;
-					else
-						enemyUnitDensity[idx]++;
+					var apparentOwner = ApparentOwner(actor);
+					if (apparentOwner == player || player.IsAlliedWith(apparentOwner))
+						continue;
+
+					if (FairObservationRules.CanObserve(
+						shroud.IsVisible(actor.CenterPosition),
+						actor.CanBeViewedByPlayer(player)))
+					{
+						if (ApparentInfo(actor).HasTraitInfo<BuildingInfo>())
+							enemyBuildingCells[idx] = true;
+						else
+							enemyUnitDensity[idx]++;
+					}
 				}
 			}
 
@@ -484,11 +586,28 @@ namespace OpenRA.Mods.Common.Traits
 				// Ch 1: Height
 				data[baseIdx + 1] = map.Height[cell];
 
-				// Ch 2: Resource density
+				// Ch 2: Resource density. Fair mode refreshes currently
+				// visible cells and replays the player's last-seen value for
+				// explored-but-fogged cells.
 				if (resourceLayer != null)
 				{
-					var resource = resourceLayer.GetResource(cell);
-					data[baseIdx + 2] = resource.Density;
+					if (!fairObservation)
+					{
+						data[baseIdx + 2] = resourceLayer.GetResource(cell).Density;
+					}
+					else
+					{
+						var memoryIndex = cellIdx;
+						var hasMemory = resourceMemory != null && memoryIndex < resourceMemory.Length;
+						var visible = shroud.IsVisible(cell);
+						var remembered = hasMemory ? resourceMemory[memoryIndex] : float.NaN;
+						var live = visible ? resourceLayer.GetResource(cell).Density : 0f;
+						var density = FairObservationRules.ResourceDensity(
+							visible, shroud.IsExplored(cell), live, remembered);
+						data[baseIdx + 2] = density;
+						if (visible && hasMemory)
+							resourceMemory[memoryIndex] = density;
+					}
 				}
 
 				// Ch 3: Passability (1=passable, 0=impassable)

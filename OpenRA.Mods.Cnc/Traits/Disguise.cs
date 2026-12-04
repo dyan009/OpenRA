@@ -109,6 +109,7 @@ namespace OpenRA.Mods.Cnc.Traits
 
 		public bool Disguised => AsPlayer != null;
 		public Player Owner => AsPlayer;
+		public ActorInfo ApparentActorInfo => AsActor;
 
 		readonly Actor self;
 		readonly DisguiseInfo info;

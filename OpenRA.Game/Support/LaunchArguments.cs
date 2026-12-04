@@ -25,6 +25,18 @@ namespace OpenRA
 		[Desc("Automatically start playing the given replay file.")]
 		public string Replay;
 
+		[Desc("Exit the process after a replay reaches its FinalGameTick (headless validation).")]
+		public bool ReplayAutoExit;
+
+		[Desc("Run replay logic at 1 ms per tick for headless validation.")]
+		public bool ReplayFastForward;
+
+		[Desc("JSONL of expected live state checkpoints (tick and sha256).")]
+		public string ReplayCheckpoints;
+
+		[Desc("Output JSONL for replay state checkpoints.")]
+		public string ReplayCheckpointOutput;
+
 		[Desc("Dump performance data into cpu.csv and render.csv in the logs folder with the given prefix.")]
 		public string Benchmark;
 
